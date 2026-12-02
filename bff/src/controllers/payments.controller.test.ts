@@ -2,6 +2,7 @@ import request from 'supertest';
 import { Express } from 'express';
 
 const API_KEY = 'sk_test_harbor_8d1e6b03c7';
+const OTHER_API_KEY = 'sk_test_blueridge_4f9c2a71e0';
 const EMPTY_PAGE = { items: [], page: 1, pageSize: 25, totalCount: 0 };
 
 let app: Express;
@@ -56,17 +57,65 @@ describe('GET /api/payments', () => {
     expect(res.body).toEqual(EMPTY_PAGE);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('isolates cached payment lists by API key', async () => {
+    const harborPage = { items: [{ id: 'pay_harbor' }], page: 1, pageSize: 25, totalCount: 1 };
+    const blueRidgePage = { items: [{ id: 'pay_blueridge' }], page: 1, pageSize: 25, totalCount: 1 };
+    fetchMock
+      .mockResolvedValueOnce(fetchResponse(200, harborPage))
+      .mockResolvedValueOnce(fetchResponse(200, blueRidgePage));
+
+    const first = await request(app).get('/api/payments?page=1').set('X-Api-Key', API_KEY);
+    const second = await request(app).get('/api/payments?page=1').set('X-Api-Key', OTHER_API_KEY);
+
+    expect(first.body).toEqual(harborPage);
+    expect(second.body).toEqual(blueRidgePage);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not serve cached payments to an invalid API key', async () => {
+    const harborPage = { items: [{ id: 'pay_harbor' }], page: 1, pageSize: 25, totalCount: 1 };
+    fetchMock
+      .mockResolvedValueOnce(fetchResponse(200, harborPage))
+      .mockResolvedValueOnce(fetchResponse(401, { error: 'Invalid API key' }));
+
+    await request(app).get('/api/payments?page=1').set('X-Api-Key', API_KEY);
+    const unauthorized = await request(app).get('/api/payments?page=1').set('X-Api-Key', 'sk_invalid');
+
+    expect(unauthorized.status).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('POST /api/payments', () => {
-  it('clears the cached list', async () => {
+  it('clears only the calling merchant cache', async () => {
+    const harborPage = { items: [{ id: 'pay_harbor' }], page: 1, pageSize: 25, totalCount: 1 };
+    const blueRidgePage = { items: [{ id: 'pay_blueridge' }], page: 1, pageSize: 25, totalCount: 1 };
+    fetchMock
+      .mockResolvedValueOnce(fetchResponse(200, harborPage))
+      .mockResolvedValueOnce(fetchResponse(200, blueRidgePage))
+      .mockResolvedValueOnce(fetchResponse(201, { id: 'pay_1', status: 'APPROVED' }))
+      .mockResolvedValueOnce(fetchResponse(200, harborPage));
+
+    await request(app).get('/api/payments').set('X-Api-Key', API_KEY);
+    await request(app).get('/api/payments').set('X-Api-Key', OTHER_API_KEY);
+    await request(app).post('/api/payments').set('X-Api-Key', API_KEY).send({ amount: 10 });
+    await request(app).get('/api/payments').set('X-Api-Key', API_KEY);
+    await request(app).get('/api/payments').set('X-Api-Key', OTHER_API_KEY);
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('POST /api/payments/:id/refund', () => {
+  it('invalidates the calling merchant cached list', async () => {
     fetchMock
       .mockResolvedValueOnce(fetchResponse(200, EMPTY_PAGE))
-      .mockResolvedValueOnce(fetchResponse(201, { id: 'pay_1', status: 'APPROVED' }))
+      .mockResolvedValueOnce(fetchResponse(200, { id: 'pay_1', status: 'REFUNDED' }))
       .mockResolvedValueOnce(fetchResponse(200, EMPTY_PAGE));
 
     await request(app).get('/api/payments').set('X-Api-Key', API_KEY);
-    await request(app).post('/api/payments').set('X-Api-Key', API_KEY).send({ amount: 10 });
+    await request(app).post('/api/payments/pay_1/refund').set('X-Api-Key', API_KEY);
     await request(app).get('/api/payments').set('X-Api-Key', API_KEY);
 
     expect(fetchMock).toHaveBeenCalledTimes(3);

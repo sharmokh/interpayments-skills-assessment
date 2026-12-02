@@ -1,24 +1,38 @@
+import crypto from 'crypto';
 import { Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from '../types';
 import { config } from '../config';
 import { fetchFromPaymentsApi, proxyGet, proxyPost } from '../services/paymentsApiProxy';
 import { ResponseCache } from '../services/responseCache';
 
-// Every terminal loads the list first, and it's the slowest query the payments API has
 const paymentListCache = new ResponseCache<unknown>(config.paymentListCacheTtlMs);
 
+function tenantPrefix(apiKey: string): string {
+  return `${crypto.createHash('sha256').update(apiKey).digest('hex')}:`;
+}
+
+function listCacheKey(apiKey: string, query: URLSearchParams): string {
+  const normalized = new URLSearchParams(query);
+  normalized.sort();
+  return `${tenantPrefix(apiKey)}${normalized.toString()}`;
+}
+
 export async function fetchPayments(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
-  const cached = paymentListCache.get(req.originalUrl);
-  if (cached) {
-    res.json(cached);
-    return;
+  const query = new URLSearchParams(req.query as Record<string, string>);
+  const cacheKey = req.apiKey ? listCacheKey(req.apiKey, query) : undefined;
+  if (cacheKey) {
+    const cached = paymentListCache.get(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
   }
 
   try {
-    const query = new URLSearchParams(req.query as Record<string, string>).toString();
-    const { status, body } = await fetchFromPaymentsApi(req, `/payments${query ? `?${query}` : ''}`);
-    if (status === 200) {
-      paymentListCache.set(req.originalUrl, body);
+    const queryString = query.toString();
+    const { status, body } = await fetchFromPaymentsApi(req, `/payments${queryString ? `?${queryString}` : ''}`);
+    if (status === 200 && cacheKey) {
+      paymentListCache.set(cacheKey, body);
     }
     res.status(status).json(body);
   } catch (err) {
@@ -32,9 +46,14 @@ export async function fetchPayment(req: AuthenticatedRequest, res: Response): Pr
 
 export async function createPayment(req: AuthenticatedRequest, res: Response): Promise<void> {
   await proxyPost(req, res, '/payments');
-  paymentListCache.clear();
+  if (req.apiKey) {
+    paymentListCache.deleteByPrefix(tenantPrefix(req.apiKey));
+  }
 }
 
 export async function refundPayment(req: AuthenticatedRequest, res: Response): Promise<void> {
   await proxyPost(req, res, `/payments/${encodeURIComponent(req.params.id)}/refund`);
+  if (req.apiKey) {
+    paymentListCache.deleteByPrefix(tenantPrefix(req.apiKey));
+  }
 }

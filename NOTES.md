@@ -98,3 +98,41 @@ Two bottlenecks were teaming up to ruin peak-hour latency:
 
 - **🧪 `surcharge-service/test/controllers/QuoteControllerSpec.scala`:** Added end-to-end HTTP tests for prepaid cards (`48471800`), unknown BINs (`63900000`), `USD` half-up rounding (`$185.00` @ `2.5%` → `$4.63` / `$189.63`), and `JPY` whole-yen half-up rounding (`¥17,415` → `¥522`; `¥150` → `¥5`), complementing the core `BigDecimal` / `HALF_UP` / `java.util.Currency` / credit-only fixes from Task 1.
 - **🖥️ `web/src/pages/NewPaymentPage.tsx`:** Added `surchargeLabel` so the Summary clearly states why a surcharge is or isn't applied for the customer's card (and prompts `Enter card number` before a BIN is entered).
+
+---
+
+## 🔓 BFF Task 4: Someone Else's Payments (`INC-4486`)
+
+### 🕵️ What happened
+
+`paymentListCache` in `bff/src/controllers/payments.controller.ts` was keyed **solely on `req.originalUrl`** (e.g., `/api/payments?page=1&pageSize=25`), treating every merchant's payment list as public community property for 10 seconds!
+
+When Merchant A opened Payments, their list sat in the shared BFF cache. When Harbor Dental opened the same URL a few seconds later, they got a cache hit with Merchant A's customers and charges. Refreshing after the 10-second TTL expired fetched Harbor Dental's own payments again.
+
+### 🚨 Whose data could have been exposed, and to whom?
+
+- **Whose data:** Any merchant whose payment list was cached in the BFF within the 10-second TTL window—exposing customer/patient names, amounts, surcharges, card network/type/last 4, status, timestamps, and payment IDs.
+- **Exposed to whom:**
+  1. **Other legitimate merchants** requesting the same URL/query string on the same BFF instance within 10 seconds.
+  2. **Anyone with *any* bogus non-empty `X-Api-Key` header:** `requireApiKey` only checks that the header exists (leaving validation to `payments-api`), so a cache hit bypassed authentication completely!
+  3. **Bonus blast radius:** `PaymentService.GetPayment` (`GET /api/payments/:id`) doesn't filter by `MerchantId`, so clicking a leaked payment ID from another merchant's list would open its full receipt too (tracked in Task 7!).
+
+### 📋 What I'd need to know before replying to Harbor Dental
+
+1. **Exposure window & scope:** When did this cache go live? From BFF + `payments-api` logs, which merchants received cached `GET /api/payments` responses immediately after a *different* merchant—and specifically, was **Harbor Dental's** own patient data served to anyone else? (Dental clinic = patient names = potential HIPAA/breach-notification obligations!)
+2. **Detail-page follow-through:** Did any API key request `GET /api/payments/:id` for a payment owned by another merchant?
+3. **External probing:** Did any invalid API key receive `200 OK` from the BFF cache?
+4. **Fix verified & aligned:** Confirm the fix is deployed and verified in production, and coordinate wording with security/legal before replying.
+
+### ⚖️ Approaches Considered & Trade-offs
+
+| Decision | Chosen | Alternatives Considered & Trade-offs |
+| --- | --- | --- |
+| **Tenant cache key** | **SHA-256 hash of `req.apiKey` + sorted query params** | • *Key by `merchant.id` via `getMerchant(req)`*: shares cache across multiple keys per merchant, but `merchantCache` has no TTL (revoked keys live forever) and adds an extra `/api/merchants/me` hop.<br>• *Shared Redis cache*: scales across multiple BFF replicas, but adds infra overhead (overkill for single-instance BFF). |
+| **Invalidation & hygiene** | **Per-tenant `deleteByPrefix` on `createPayment` & `refundPayment` + evict expired entries on `get()`** | • *Global `clear()` on write*: 1 line of code, but one busy merchant constantly wipes every other merchant's cache. |
+
+### 🔧 What I changed
+
+- **🔑 `bff/src/controllers/payments.controller.ts`:** Keyed `paymentListCache` by SHA-256 hash of `req.apiKey` + sorted query params so tenants (and invalid keys) never share cache entries, and raw API keys aren't stored as map keys. Scoped invalidation to the calling tenant on both `createPayment` and `refundPayment`.
+- **🧹 `bff/src/services/responseCache.ts`:** Added `deleteByPrefix` for per-tenant invalidation and deleted expired entries on `get()` so stale keys don't leak memory.
+- **🧪 `payments.controller.test.ts` & `responseCache.test.ts`:** Added tests for cross-merchant isolation, invalid API key rejection against a warm cache, per-tenant invalidation on create/refund, and prefix deletion.

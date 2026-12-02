@@ -40,4 +40,17 @@ describe('ResponseCache', () => {
     expect(cache.get('a')).toBeUndefined();
     expect(cache.get('b')).toBeUndefined();
   });
+
+  it('drops only matching entries on deleteByPrefix', () => {
+    const cache = new ResponseCache<string>(1000);
+    cache.set('m1:page=1', 'm1-p1');
+    cache.set('m1:page=2', 'm1-p2');
+    cache.set('m2:page=1', 'm2-p1');
+
+    cache.deleteByPrefix('m1:');
+
+    expect(cache.get('m1:page=1')).toBeUndefined();
+    expect(cache.get('m1:page=2')).toBeUndefined();
+    expect(cache.get('m2:page=1')).toBe('m2-p1');
+  });
 });
