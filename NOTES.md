@@ -76,3 +76,25 @@ Two bottlenecks were teaming up to ruin peak-hour latency:
 | **p99 latency** | 121.7 ms | 10.6 ms | **11.5× faster** |
 | **Max latency** | 597.0 ms | 64.3 ms | **9.3× faster** |
 | **Errors** | 0 | 0 | — |
+
+---
+
+## 📏 Scala Task 3: Surcharge Rules
+
+### 🕵️ Where the service bent the rules (`docs/surcharging.md`)
+
+- **🚫 Rules 1 & 2 (Credit only / if in doubt, don't):** `SurchargeRules.isSurchargeable` only checked `!= Debit`, so `Prepaid` and `Unknown` cards snuck past the bouncer and got surcharged.
+- **🔢 Rule 3 (Rounding & currency scale):** Used banker's rounding (`HALF_EVEN`) instead of `HALF_UP`, did math in `Double`, and hardcoded 2 decimal places (breaking `JPY` 🇯🇵).
+- **🖥️ Rule 4 (Terminal matches the card):** `NewPaymentPage` used to guess its own surcharge locally, and even after switching to live quotes, didn't spell out *why* a debit/prepaid/unknown card had `$0.00` surcharge.
+
+### ⚖️ Approaches Considered & Trade-offs
+
+| Decision | Chosen | Alternatives Considered & Trade-offs |
+| --- | --- | --- |
+| **Terminal Summary copy** | **Contextual card-type labels** (`debit — none`, `prepaid — none`, `unknown card — none`, `Enter card number`) | • *Bare `Card surcharge: $0.00` / `—`*: simpler code, but less clear to cashiers and customers why no surcharge applies. |
+| **Rule test coverage** | **End-to-end `QuoteControllerSpec` tests** against real `bins.csv.gz` and `merchants.json` (plus unit tests in `SurchargeCalculatorSpec`) | • *Unit tests only*: marginally faster, but wouldn't catch JSON/controller/fixture wiring bugs. |
+
+### 🔧 What I changed
+
+- **🧪 `surcharge-service/test/controllers/QuoteControllerSpec.scala`:** Added end-to-end HTTP tests for prepaid cards (`48471800`), unknown BINs (`63900000`), `USD` half-up rounding (`$185.00` @ `2.5%` → `$4.63` / `$189.63`), and `JPY` whole-yen half-up rounding (`¥17,415` → `¥522`; `¥150` → `¥5`), complementing the core `BigDecimal` / `HALF_UP` / `java.util.Currency` / credit-only fixes from Task 1.
+- **🖥️ `web/src/pages/NewPaymentPage.tsx`:** Added `surchargeLabel` so the Summary clearly states why a surcharge is or isn't applied for the customer's card (and prompts `Enter card number` before a BIN is entered).

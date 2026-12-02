@@ -16,6 +16,16 @@ type PaymentForm_Shape = {
   customerName?: string
 }
 
+const surchargeLabel = (quote: SurchargeQuote | undefined, merchantRate: number): string => {
+  if (merchantRate === 0) return 'Card surcharge (not enabled)'
+  if (!quote) return 'Card surcharge'
+  if (quote.surchargeable && quote.rate > 0) return `Card surcharge (${quote.rate}%)`
+  if (quote.cardType === 'DEBIT') return 'Card surcharge (debit — none)'
+  if (quote.cardType === 'PREPAID') return 'Card surcharge (prepaid — none)'
+  if (quote.cardType === 'UNKNOWN') return 'Card surcharge (unknown card — none)'
+  return 'Card surcharge'
+}
+
 export const NewPaymentPage = () => {
   const navigate = useNavigate()
   const { message } = App.useApp()
@@ -199,17 +209,15 @@ export const NewPaymentPage = () => {
           <dl className='summary'>
             <dt>Amount</dt>
             <dd>{formatMoney(quote ? quote.amount : amount, merchant.currency)}</dd>
-            <dt>
-              {quote && quote.surchargeable && quote.rate > 0
-                ? `Card surcharge (${quote.rate}%)`
-                : 'Card surcharge'}
-            </dt>
+            <dt>{surchargeLabel(quote, merchant.surchargeRate)}</dt>
             <dd>
               {quoteLoading
                 ? 'Calculating…'
                 : quote
                   ? formatMoney(quote.surcharge, merchant.currency)
-                  : '—'}
+                  : amount > 0 && !bin
+                    ? 'Enter card number'
+                    : '—'}
             </dd>
             <dt className='summary-total'>Total</dt>
             <dd className='summary-total'>

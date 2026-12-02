@@ -38,6 +38,53 @@ class QuoteControllerSpec extends PlaySpec
       (json \ "total").as[Double] mustBe 100.00
     }
 
+    "not surcharge a prepaid card" in {
+      val result = quote(Json.obj("merchantId" -> "mer_001", "amount" -> 100.00, "bin" -> "48471800"))
+
+      status(result) mustBe OK
+      val json = contentAsJson(result)
+      (json \ "cardType").as[String] mustBe "PREPAID"
+      (json \ "surchargeable").as[Boolean] mustBe false
+      (json \ "rate").as[Double] mustBe 0.0
+      (json \ "surcharge").as[Double] mustBe 0.0
+      (json \ "total").as[Double] mustBe 100.00
+    }
+
+    "not surcharge an unknown bin" in {
+      val result = quote(Json.obj("merchantId" -> "mer_001", "amount" -> 100.00, "bin" -> "63900000"))
+
+      status(result) mustBe OK
+      val json = contentAsJson(result)
+      (json \ "cardType").as[String] mustBe "UNKNOWN"
+      (json \ "surchargeable").as[Boolean] mustBe false
+      (json \ "rate").as[Double] mustBe 0.0
+      (json \ "surcharge").as[Double] mustBe 0.0
+      (json \ "total").as[Double] mustBe 100.00
+    }
+
+    "round half up to the cent for USD" in {
+      val result = quote(Json.obj("merchantId" -> "mer_002", "amount" -> 185.00, "bin" -> "41111111"))
+
+      status(result) mustBe OK
+      val json = contentAsJson(result)
+      (json \ "surcharge").as[BigDecimal] mustBe BigDecimal("4.63")
+      (json \ "total").as[BigDecimal] mustBe BigDecimal("189.63")
+    }
+
+    "round half up to whole yen for JPY" in {
+      val result = quote(Json.obj("merchantId" -> "mer_003", "amount" -> 17415, "bin" -> "41111111"))
+
+      status(result) mustBe OK
+      val json = contentAsJson(result)
+      (json \ "surcharge").as[BigDecimal] mustBe BigDecimal("522")
+      (json \ "total").as[BigDecimal] mustBe BigDecimal("17937")
+
+      val halfUp = quote(Json.obj("merchantId" -> "mer_003", "amount" -> 150, "bin" -> "41111111"))
+      status(halfUp) mustBe OK
+      (contentAsJson(halfUp) \ "surcharge").as[BigDecimal] mustBe BigDecimal("5")
+      (contentAsJson(halfUp) \ "total").as[BigDecimal] mustBe BigDecimal("155")
+    }
+
     "not surcharge when the merchant has surcharging off" in {
       val result = quote(Json.obj("merchantId" -> "mer_004", "amount" -> 40.00, "bin" -> "41111111"))
       status(result) mustBe OK
