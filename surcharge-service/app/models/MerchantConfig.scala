@@ -6,7 +6,7 @@ import play.api.libs.json._
 case class MerchantConfig(merchantId: String,
                           name: String,
                           currency: String,
-                          surchargeRate: Double,
+                          surchargeRate: BigDecimal,
                           surchargeEnabled: Boolean)
 
 object MerchantConfig {

@@ -2,7 +2,7 @@ package models
 
 import play.api.libs.json._
 
-case class QuoteRequest(merchantId: String, amount: Double, bin: String)
+case class QuoteRequest(merchantId: String, amount: BigDecimal, bin: String)
 
 object QuoteRequest {
   implicit val QuoteRequestReads: Reads[QuoteRequest] = Json.reads[QuoteRequest]
@@ -13,10 +13,10 @@ case class Quote(merchantId: String,
                  network: String,
                  cardType: CardType,
                  surchargeable: Boolean,
-                 rate: Double,
-                 amount: Double,
-                 surcharge: Double,
-                 total: Double)
+                 rate: BigDecimal,
+                 amount: BigDecimal,
+                 surcharge: BigDecimal,
+                 total: BigDecimal)
 
 object Quote {
   implicit val QuoteWrites: OWrites[Quote] = Json.writes[Quote]

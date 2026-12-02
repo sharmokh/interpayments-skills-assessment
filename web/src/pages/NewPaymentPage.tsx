@@ -6,7 +6,7 @@ import { createPayment, quoteSurcharge, SurchargeQuote } from '../api/payments'
 import { describeCard } from '../components/CardLabel'
 import { useMerchant } from '../merchants/MerchantContext'
 import { binOf, digitsOnly, formatCardNumber, isValidCardNumber, parseExpiry } from '../utils/card'
-import { formatMoney, previewSurcharge } from '../utils/money'
+import { currencyFractionDigits, formatMoney } from '../utils/money'
 
 type PaymentForm_Shape = {
   amount: number
@@ -23,26 +23,60 @@ export const NewPaymentPage = () => {
   const [form] = Form.useForm<PaymentForm_Shape>()
   const [ submitting, setSubmitting ] = useState(false)
   const [ error, setError ] = useState<string>()
-  const [ card, setCard ] = useState<SurchargeQuote>()
+  const [ card, setCard ] = useState<Pick<SurchargeQuote, 'network' | 'cardType'>>()
+  const [ quote, setQuote ] = useState<SurchargeQuote>()
+  const [ quoteLoading, setQuoteLoading ] = useState(false)
+  const [ quoteError, setQuoteError ] = useState<string>()
+  const [ quoteAttempt, setQuoteAttempt ] = useState(0)
 
   const amount = Form.useWatch('amount', form) ?? 0
   const bin = binOf(Form.useWatch('cardNumber', form) ?? '')
+  const precision = currencyFractionDigits(merchant.currency)
+  const minAmount = 1 / 10 ** precision
 
-  // only used for the card label under the input, the amount is a placeholder
   useEffect(() => {
     if (!bin) {
       setCard(undefined)
+      setQuote(undefined)
+      setQuoteError(undefined)
+      setQuoteLoading(false)
       return
     }
-    let active = true
-    quoteSurcharge(1, bin)
-      .then(q => { if (active) setCard(q) })
-      .catch(() => { if (active) setCard(undefined) })
-    return () => { active = false }
-  }, [bin])
 
-  const surcharge = amount > 0 ? previewSurcharge(amount, merchant.surchargeRate) : 0
-  const total = amount + surcharge
+    const quoteAmount = amount > 0 ? amount : 1
+    let active = true
+    setQuote(undefined)
+    setQuoteError(undefined)
+    setQuoteLoading(amount > 0)
+
+    const timer = setTimeout(() => {
+      quoteSurcharge(quoteAmount, bin)
+        .then(q => {
+          if (!active) return
+          setCard({ network: q.network, cardType: q.cardType })
+          if (amount > 0) {
+            setQuote(q)
+          }
+        })
+        .catch(e => {
+          if (!active) return
+          setCard(undefined)
+          if (amount > 0) {
+            setQuoteError(errorMessage(e))
+          }
+        })
+        .finally(() => {
+          if (active) setQuoteLoading(false)
+        })
+    }, 150)
+
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [amount, bin, merchant.id, quoteAttempt])
+
+  const canCharge = !quoteLoading && !quoteError && (!bin || !(amount > 0) || Boolean(quote))
 
   const onFinish = async (values: PaymentForm_Shape) => {
     const expiry = parseExpiry(values.expiry)!
@@ -84,7 +118,7 @@ export const NewPaymentPage = () => {
 
           <Form form={form} layout='vertical' requiredMark='optional' onFinish={onFinish} disabled={submitting}>
             <Form.Item label={`Amount (${merchant.currency})`} name='amount' rules={[{ required: true, message: 'Enter an amount' }]}>
-              <InputNumber min={0.01} precision={2} style={{ width: '100%' }} placeholder='0.00' />
+              <InputNumber min={minAmount} precision={precision} style={{ width: '100%' }} placeholder={precision === 0 ? '0' : '0.00'} />
             </Form.Item>
 
             <Form.Item
@@ -139,8 +173,8 @@ export const NewPaymentPage = () => {
               <Input autoComplete='cc-name' maxLength={100} />
             </Form.Item>
 
-            <Button type='primary' htmlType='submit' size='large' block loading={submitting}>
-              Charge {formatMoney(total, merchant.currency)}
+            <Button type='primary' htmlType='submit' size='large' block loading={submitting} disabled={!canCharge}>
+              {quote ? `Charge ${formatMoney(quote.total, merchant.currency)}` : 'Charge'}
             </Button>
           </Form>
         </Card>
@@ -148,13 +182,45 @@ export const NewPaymentPage = () => {
 
       <Col xs={24} md={10}>
         <Card title='Summary'>
+          {quoteError && (
+            <Alert
+              type='warning'
+              showIcon
+              message='Unable to calculate surcharge'
+              description='The surcharge service could not be reached. Please try again before charging.'
+              action={
+                <Button size='small' onClick={() => setQuoteAttempt(n => n + 1)}>
+                  Retry
+                </Button>
+              }
+              style={{ marginBottom: 16 }}
+            />
+          )}
           <dl className='summary'>
             <dt>Amount</dt>
-            <dd>{formatMoney(amount, merchant.currency)}</dd>
-            <dt>Card surcharge ({merchant.surchargeRate}%)</dt>
-            <dd>{formatMoney(surcharge, merchant.currency)}</dd>
+            <dd>{formatMoney(quote ? quote.amount : amount, merchant.currency)}</dd>
+            <dt>
+              {quote && quote.surchargeable && quote.rate > 0
+                ? `Card surcharge (${quote.rate}%)`
+                : 'Card surcharge'}
+            </dt>
+            <dd>
+              {quoteLoading
+                ? 'Calculating…'
+                : quote
+                  ? formatMoney(quote.surcharge, merchant.currency)
+                  : '—'}
+            </dd>
             <dt className='summary-total'>Total</dt>
-            <dd className='summary-total'>{formatMoney(total, merchant.currency)}</dd>
+            <dd className='summary-total'>
+              {quoteLoading
+                ? 'Calculating…'
+                : quote
+                  ? formatMoney(quote.total, merchant.currency)
+                  : amount > 0
+                    ? '—'
+                    : formatMoney(0, merchant.currency)}
+            </dd>
           </dl>
         </Card>
       </Col>

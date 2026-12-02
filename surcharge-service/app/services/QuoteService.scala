@@ -4,6 +4,7 @@ import models.{CardInfo, Quote, QuoteError, QuoteRequest}
 
 import jakarta.inject._
 import scala.concurrent.{ExecutionContext, Future}
+import scala.math.BigDecimal.RoundingMode
 
 @Singleton
 class QuoteService @Inject()(merchants: MerchantDirectory, bins: BinTable)(implicit ec: ExecutionContext) {
@@ -17,8 +18,11 @@ class QuoteService @Inject()(merchants: MerchantDirectory, bins: BinTable)(impli
         case Some(merchant) =>
           val card = bins.lookup(request.bin).getOrElse(CardInfo.Unknown)
           val surchargeable = merchant.surchargeEnabled && SurchargeRules.isSurchargeable(card)
-          val rate = if (surchargeable) merchant.surchargeRate else 0.0
-          val surcharge = if (surchargeable) SurchargeCalculator.surcharge(request.amount, rate) else 0.0
+          val rate = if (surchargeable) merchant.surchargeRate else BigDecimal(0)
+          val scale = SurchargeCalculator.scaleFor(merchant.currency)
+          val amount = request.amount.setScale(scale, RoundingMode.HALF_UP)
+          val surcharge = if (surchargeable) SurchargeCalculator.surcharge(amount, rate, merchant.currency) else BigDecimal(0).setScale(scale)
+          val total = SurchargeCalculator.total(amount, surcharge, merchant.currency)
 
           Right(Quote(
             merchantId = merchant.merchantId,
@@ -27,9 +31,9 @@ class QuoteService @Inject()(merchants: MerchantDirectory, bins: BinTable)(impli
             cardType = card.cardType,
             surchargeable = surchargeable,
             rate = rate,
-            amount = request.amount,
+            amount = amount,
             surcharge = surcharge,
-            total = request.amount + surcharge
+            total = total
           ))
       }
     }

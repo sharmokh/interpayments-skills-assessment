@@ -9,10 +9,10 @@ const formatter = (currency: string) => {
 
 export const formatMoney = (amount: number, currency: string) => formatter(currency).format(amount)
 
-// gateway amounts come back in minor units (cents)
+export const currencyFractionDigits = (currency: string) =>
+  formatter(currency).resolvedOptions().maximumFractionDigits ?? 2
+
 export const formatMinorUnits = (minor: number, currency: string) => {
-  const digits = formatter(currency).resolvedOptions().maximumFractionDigits ?? 2
+  const digits = currencyFractionDigits(currency)
   return formatMoney(minor / 10 ** digits, currency)
 }
-
-export const previewSurcharge = (amount: number, rate: number) => Math.round(amount * rate) / 100
