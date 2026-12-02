@@ -38,3 +38,41 @@ To resolve `INC-4478` end-to-end in `payments-api/`:
 2. **`Services/PaymentService.cs` (line 17):**
    Replace `AmountMinor: (long)(quote.Total * 100)` with a currency-aware `ToMinorUnits(decimal amount, string currency)` helper using currency exponents (`JPY` → `0`, `USD`/`CAD`/`EUR`/`GBP`/`MXN` → `2`) and `(long)Math.Round(amount * factor, 0, MidpointRounding.AwayFromZero)`.
    *Why:* Eliminates both IEEE 754 truncation (the 1¢ shortfalls on `Blue Ridge Outfitters` and `Harbor Dental`) and the 100× overcharge on zero-decimal currencies like `JPY`.
+
+---
+
+## ⚡ Scala Task 2: Latency Under Load
+
+### 🕵️ What was slowing `surcharge-service` down
+
+Two bottlenecks were teaming up to ruin peak-hour latency:
+
+1. **🐌 The 221k-Row Scavenger Hunt (`BinTable.scala`):**
+   Every single lookup linearly scanned all **221,542** BIN ranges with `String` comparisons (`ranges.filter(_.contains(b)).sortBy(_.width)`), allocating a filtered `Vector` and parsing `Long` widths on every call. Under 64 concurrent workers, the CPU was basically doing cardio.
+2. **😴 Nap Time on the Main Thread Pool (`MerchantDirectory.scala`):**
+   `OnboardingClient.fetchMerchant` blocks for 5–15ms (`Thread.sleep`), and `MerchantDirectory.find` ran it right on Play's default `ExecutionContext` with **zero caching**. Under load, all worker threads were busy napping while re-fetching the exact same 4 merchants over and over.
+
+### ⚖️ Approaches Considered & Trade-offs
+
+| Decision | Chosen | Alternatives Considered & Trade-offs |
+| --- | --- | --- |
+| **BIN lookup structure** | **Startup sweep-line flattening → disjoint primitive `Array[Int]` + `Arrays.binarySearch`** (`O(log M)`, zero allocs) | • *Sorted by `start` + `prefixMaxEnd` / Interval Tree*: preserves raw intervals, but backward scan degrades toward `O(N)` under broad issuer ranges and tree nodes add heap/cache overhead.<br>• *8-digit decimal prefix trie*: `O(8)` lookup, but arbitrary numeric ranges don't align to decimal prefixes and explode memory. |
+| **Merchant lookups** | **TTL cache (`ConcurrentHashMap` + single-flight `Future` coalescing + failure eviction) + dedicated blocking pool** | • *Dedicated blocking pool only (no cache)*: always fresh configs, but still pays 5–15ms per quote and hammers onboarding at peak.<br>• *Caffeine with `refreshAfterWrite`*: avoids even TTL-expiry tail spikes via background refresh, at the cost of a new external dependency. |
+| **Per-request INFO logging** | **Kept `logger.info` as-is** | • *Demote to `debug` or Logback `AsyncAppender`*: squeezes out extra throughput above 11k req/s, at the trade-off of losing synchronous per-quote INFO audit logs. |
+
+### 🔧 What I changed
+
+- **⚡ `BinTable.scala`:** Flattened overlapping BIN ranges once at startup (sweep-line + min-heap by `(width, index)`) into sorted, disjoint primitive `Array[Int]` segments + pre-allocated `Array[CardInfo]`, giving `O(log M)` lookups with zero per-request allocations while preserving exact narrowest-range-wins semantics.
+- **🧠 `MerchantDirectory.scala` & `application.conf`:** Added a configurable TTL cache (`surcharge.merchants.cacheTtlSeconds = 60`) with single-flight `Future` coalescing (64 concurrent misses = 1 upstream call; failures evicted instead of cached) and moved blocking onboarding calls onto a dedicated daemon thread pool with an `ApplicationLifecycle` shutdown hook.
+- **🧪 `BinTableSpec.scala`:** Added tests for empty tables and boundaries on both sides of nested overlapping ranges.
+
+### 📊 Before vs. After (`node scripts/load-test.mjs` — 64 workers, 20s, prod mode)
+
+| Metric | Before (`ff00ee2`) | After | Improvement |
+| --- | ---: | ---: | ---: |
+| **Throughput** | 1,097 req/s (21,974 total) | 11,000 req/s (219,965 total) | **10.0×** 🚀 |
+| **p50 latency** | 55.8 ms | 5.3 ms | **10.5× faster** |
+| **p95 latency** | 99.0 ms | 8.5 ms | **11.6× faster** |
+| **p99 latency** | 121.7 ms | 10.6 ms | **11.5× faster** |
+| **Max latency** | 597.0 ms | 64.3 ms | **9.3× faster** |
+| **Errors** | 0 | 0 | — |

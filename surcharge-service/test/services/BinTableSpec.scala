@@ -40,5 +40,20 @@ class BinTableSpec extends PlaySpec {
     "return None when no range matches" in {
       table.lookup("6390000000000005") mustBe None
     }
+
+    "return None for an empty table" in {
+      new BinTable(Vector.empty).lookup("41111111") mustBe None
+    }
+
+    "handle boundaries on both sides of nested ranges" in {
+      table.lookup("40000499").map(_.cardType) mustBe Some(CardType.Credit)
+      table.lookup("40000500").map(_.cardType) mustBe Some(CardType.Debit)
+      table.lookup("40000549").map(_.cardType) mustBe Some(CardType.Debit)
+      table.lookup("40000550").map(_.cardType) mustBe Some(CardType.Prepaid)
+      table.lookup("40000559").map(_.cardType) mustBe Some(CardType.Prepaid)
+      table.lookup("40000560").map(_.cardType) mustBe Some(CardType.Debit)
+      table.lookup("39999999") mustBe None
+      table.lookup("40010000") mustBe None
+    }
   }
 }
