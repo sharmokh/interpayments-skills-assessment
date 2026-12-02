@@ -90,4 +90,65 @@ describe('POST /api/surcharge/quote', () => {
     expect(res.status).toBe(400);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('retries once on a transient surcharge service failure and succeeds', async () => {
+    let quoteAttempts = 0;
+    fetchMock.mockImplementation(async (url: URL) => {
+      if (url.pathname === '/api/merchants/me') return fetchResponse(200, HARBOR);
+      quoteAttempts += 1;
+      if (quoteAttempts === 1) throw new TypeError('fetch failed');
+      return fetchResponse(200, QUOTE);
+    });
+
+    const res = await request(app)
+      .post('/api/surcharge/quote')
+      .set('X-Api-Key', API_KEY)
+      .send({ amount: 100, bin: '41111111' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.total).toBe(102.5);
+    expect(quoteAttempts).toBe(2);
+  });
+
+  it('returns 503 without crashing when the surcharge service stays unreachable', async () => {
+    fetchMock.mockImplementation(async (url: URL) => {
+      if (url.pathname === '/api/merchants/me') return fetchResponse(200, HARBOR);
+      throw new TypeError('fetch failed');
+    });
+
+    const res = await request(app)
+      .post('/api/surcharge/quote')
+      .set('X-Api-Key', API_KEY)
+      .send({ amount: 100, bin: '41111111' });
+
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ error: 'Surcharge service unavailable' });
+  });
+
+  it('returns 503 when the surcharge service returns non-JSON error output', async () => {
+    fetchMock.mockImplementation(async (url: URL) => {
+      if (url.pathname === '/api/merchants/me') return fetchResponse(200, HARBOR);
+      return new Response('<html>502 Bad Gateway</html>', { status: 502 });
+    });
+
+    const res = await request(app)
+      .post('/api/surcharge/quote')
+      .set('X-Api-Key', API_KEY)
+      .send({ amount: 100, bin: '41111111' });
+
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ error: 'Surcharge service unavailable' });
+  });
+
+  it('returns 502 when the payments API is unreachable during merchant lookup', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'));
+
+    const res = await request(app)
+      .post('/api/surcharge/quote')
+      .set('X-Api-Key', API_KEY)
+      .send({ amount: 100, bin: '41111111' });
+
+    expect(res.status).toBe(502);
+    expect(res.body).toEqual({ error: 'Payments API unavailable' });
+  });
 });

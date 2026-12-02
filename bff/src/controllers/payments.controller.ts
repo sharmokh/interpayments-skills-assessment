@@ -41,7 +41,7 @@ export async function fetchPayments(req: AuthenticatedRequest, res: Response, ne
 }
 
 export async function fetchPayment(req: AuthenticatedRequest, res: Response): Promise<void> {
-  await proxyGet(req, res, `/payments/${encodeURIComponent(req.params.id)}`);
+  await proxyGet(req, res, `/payments/${encodeURIComponent(String(req.params.id))}`);
 }
 
 export async function createPayment(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -52,7 +52,7 @@ export async function createPayment(req: AuthenticatedRequest, res: Response): P
 }
 
 export async function refundPayment(req: AuthenticatedRequest, res: Response): Promise<void> {
-  await proxyPost(req, res, `/payments/${encodeURIComponent(req.params.id)}/refund`);
+  await proxyPost(req, res, `/payments/${encodeURIComponent(String(req.params.id))}/refund`);
   if (req.apiKey) {
     paymentListCache.deleteByPrefix(tenantPrefix(req.apiKey));
   }

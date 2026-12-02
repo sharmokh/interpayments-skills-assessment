@@ -136,3 +136,43 @@ When Merchant A opened Payments, their list sat in the shared BFF cache. When Ha
 - **🔑 `bff/src/controllers/payments.controller.ts`:** Keyed `paymentListCache` by SHA-256 hash of `req.apiKey` + sorted query params so tenants (and invalid keys) never share cache entries, and raw API keys aren't stored as map keys. Scoped invalidation to the calling tenant on both `createPayment` and `refundPayment`.
 - **🧹 `bff/src/services/responseCache.ts`:** Added `deleteByPrefix` for per-tenant invalidation and deleted expired entries on `get()` so stale keys don't leak memory.
 - **🧪 `payments.controller.test.ts` & `responseCache.test.ts`:** Added tests for cross-merchant isolation, invalid API key rejection against a warm cache, per-tenant invalidation on create/refund, and prefix deletion.
+
+---
+
+## 💥 BFF Task 5: Everyone's Terminal Goes Down (`INC-4493`)
+
+### 🕵️ Why one failed call took down every terminal
+
+Classic **Express 4 + Node 20+** domino effect:
+
+1. Express 4 (`^4.21.2`) does **not** catch rejected promises returned by `async` route handlers.
+2. `quoteSurcharge` (`surcharge.controller.ts`) had **no `try/catch`**, so when `fetchQuote` threw `TypeError: fetch failed` (e.g., `ENOTFOUND surcharge-service` during a deploy, or a non-JSON 502 HTML page), the rejection escaped unhandled.
+3. In Node 15+, an `unhandledRejection` **kills the entire Node process immediately**. One merchant's failed preview quote crashed the BFF container, dropping in-flight requests and showing errors on *every* merchant's terminal until the container restarted.
+4. Neither `surchargeServiceClient` nor `paymentsApiProxy` had request timeouts or safe JSON parsing, so a hung dependency could stall connections indefinitely.
+
+### 🧭 What the terminal should do when `surcharge-service` is slow or down (Rule 4)
+
+**Absorb brief deploy blips with 1 fast retry (150ms), then fail fast and fail closed (`503 Service Unavailable` after 2s timeout).**
+
+Silently degrading to `$0` surcharge (Rule 2) in the BFF alone creates a **Rule 4 trap**: if `surcharge-service` is down for 2 seconds during preview (customer sees `$0` surcharge) and comes back up right as the cashier hits **Charge**, `payments-api` would re-quote and charge a surcharge the customer never saw! With our fail-closed `503` + **Retry** button in `NewPaymentPage`, the customer is never charged a penny they didn't approve. *(Pair this with signed quotes in Task 7 if we later want safe `$0` degradation during prolonged outages.)*
+
+### ⚖️ Approaches Considered & Trade-offs
+
+| Decision | Chosen | Alternatives Considered & Trade-offs |
+| --- | --- | --- |
+| **Catching async route errors** | **Upgrade to Express 5 (`express@5`)** — native rejected-promise forwarding on every route | • *Express 4 + `asyncHandler` wrapper*: zero dep changes, but easy to forget on a future route.<br>• *Express 4 + `express-async-errors`*: patches Express 4 globally, but adds a monkey-patch dependency that Express 5 obsoletes. |
+| **`surcharge-service` outage behavior** | **2s timeout + 1 fast retry (150ms) on transient 5xx/network errors → fail closed (`503`)** | • *No retry (immediate `503`)*: ~150ms faster on hard outages, but exposes users to every brief deploy blip.<br>• *Degrade to `$0` in BFF*: keeps checkout running, but violates Rule 4 unless `payments-api` locks in the previewed quote (tracked in Task 7!). |
+
+### 📡 How we'd catch this in production before a merchant does
+
+- **🔁 Container restart & exit-code alerts:** Page on-call immediately on any BFF container restart or non-zero exit (a crashing container should never go unnoticed for weeks).
+- **📈 Route & dependency SLO alerts:** Alert on BFF `5xx` rate (especially `503` on `/api/surcharge/quote`), retry rate, upstream timeout rate, and `surcharge-service` p95 latency spikes.
+- **🐤 Synthetic canary checks:** Hit `/health` and a test quote every 30s so DNS/deploy blips alert us before merchants notice.
+- **🚀 Zero-downtime deploys:** Pair `surcharge-service` deploys with readiness probes + graceful connection draining so rolling deploys never produce `ENOTFOUND` blips in the first place.
+
+### 🔧 What I changed
+
+- **⬆️ `bff/package.json` & `payments.controller.ts`:** Upgraded `express` and `@types/express` to **v5** so every current and future `async` route/middleware forwards rejections to `errorHandler` automatically (updated `req.params.id` to `String(req.params.id)` for Express 5 types).
+- **⏱️ `bff/src/services/surchargeServiceClient.ts`, `paymentsApiProxy.ts`, `config/index.ts`:** Added configurable timeouts (`SURCHARGE_TIMEOUT_MS=2000`, `PAYMENTS_API_TIMEOUT_MS=15000`), 1 fast retry (`SURCHARGE_RETRY_DELAY_MS=150`) on transient network/5xx errors for quotes, safe JSON parsing, and clean `503`/`502` `UpstreamError` mapping.
+- **🧰 `bff/src/middleware/errorHandler.ts`:** Added `res.headersSent` guard and stack logging for unexpected 500s.
+- **🧪 `bff/src/controllers/surcharge.controller.test.ts`:** Added tests for transient retry recovery (`200`), persistent `ENOTFOUND` (`503`), non-JSON error pages (`503`), and `payments-api` outage during merchant lookup (`502`).

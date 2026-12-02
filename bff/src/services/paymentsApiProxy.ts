@@ -1,6 +1,6 @@
 import { Response } from 'express';
 import { config } from '../config';
-import { AuthenticatedRequest } from '../types';
+import { AuthenticatedRequest, UpstreamError } from '../types';
 
 function forwardedHeaders(req: AuthenticatedRequest): Record<string, string> {
   return {
@@ -16,14 +16,28 @@ export async function fetchFromPaymentsApi(
   method = 'GET',
   body?: unknown,
 ): Promise<{ status: number; body: any }> {
-  const response = await fetch(new URL(`/api${path}`, config.paymentsApiUrl), {
-    method,
-    headers: forwardedHeaders(req),
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let response: globalThis.Response;
+  try {
+    response = await fetch(new URL(`/api${path}`, config.paymentsApiUrl), {
+      method,
+      headers: forwardedHeaders(req),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(config.paymentsApiTimeoutMs),
+    });
+  } catch (err) {
+    console.error(`Payments API request failed: method=${method} path=${path} error=${err}`);
+    throw new UpstreamError(502, 'Payments API unavailable');
+  }
 
   const text = await response.text();
-  return { status: response.status, body: text ? JSON.parse(text) : undefined };
+  if (!text) {
+    return { status: response.status, body: undefined };
+  }
+  try {
+    return { status: response.status, body: JSON.parse(text) };
+  } catch {
+    throw new UpstreamError(502, 'Payments API returned an invalid response');
+  }
 }
 
 export async function proxyGet(req: AuthenticatedRequest, res: Response, path: string): Promise<void> {
