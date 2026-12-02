@@ -15,12 +15,12 @@
 
 **`surcharge-service` should be the single source of truth.** Putting surcharge math in the frontend is like having two clocks in the same room—sooner or later they disagree, and Rule 4 (*"what the customer sees is what they pay"*) goes out the window. Both the terminal preview and `payments-api` should rely on `surcharge-service` quotes computed in exact decimal arithmetic.
 
-### ⚖️ Approaches Considered & Trade-offs
+### ⚖️ Approaches considered & trade-offs
 
 | Decision | Chosen | Alternatives Considered & Trade-offs |
 | --- | --- | --- |
 | **Terminal preview source** | **Live quote from `surcharge-service` via BFF** (debounced, stale-safe) | • *Fix client-side `previewSurcharge`*: zero extra requests when amount changes, but duplicates business rules in JS and will drift again.<br>• *Pass `expectedTotal` / signed quote token into `POST /api/payments`*: closes the TOCTOU window if rates or availability change mid-checkout, but requires a cross-service contract change (tracked in Task 7!). |
-| **Monetary wire representation** | **Exact decimal (`BigDecimal` / `decimal`) keeping existing major-unit JSON contract** | • *Integer minor units (`amountMinor`, `totalMinor`) end-to-end*: gold standard for greenfield payment APIs, but a breaking change across all 4 services, seed data, and tests (tracked in Task 7!). |
+| **Monetary wire representation** | **Exact decimal (`BigDecimal` / `decimal`) keeping existing major-unit JSON contract** | • *Integer minor units (`amountMinor`, `totalMinor`) end-to-end*: gold standard for greenfield payment APIs, but a breaking change across all 4 services, seed data, and tests (tracked in "What I'd Do With More Time" below!). |
 
 ### 🔧 What I changed (Scala + TypeScript track)
 
@@ -29,7 +29,7 @@
 - **⚙️ `surcharge-service/`** (`Surcharging.scala`, `QuoteService.scala`, `Quote.scala`, `MerchantConfig.scala`, `SurchargeCalculatorSpec.scala`):
   Switched money fields to `BigDecimal`, changed rounding to `HALF_UP` using `java.util.Currency.getDefaultFractionDigits` (`JPY` = `0`, `USD` = `2`), and locked surcharging down to `CardType.Credit` only.
 
-### 🏦 Required `.NET` Fix (`payments-api/` — described per Scala track)
+### 🏦 Required `.NET` fix (`payments-api/` — described per Scala track)
 
 To resolve `INC-4478` end-to-end in `payments-api/`:
 
@@ -52,7 +52,7 @@ Two bottlenecks were teaming up to ruin peak-hour latency:
 2. **😴 Nap Time on the Main Thread Pool (`MerchantDirectory.scala`):**
    `OnboardingClient.fetchMerchant` blocks for 5–15ms (`Thread.sleep`), and `MerchantDirectory.find` ran it right on Play's default `ExecutionContext` with **zero caching**. Under load, all worker threads were busy napping while re-fetching the exact same 4 merchants over and over.
 
-### ⚖️ Approaches Considered & Trade-offs
+### ⚖️ Approaches considered & trade-offs
 
 | Decision | Chosen | Alternatives Considered & Trade-offs |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Two bottlenecks were teaming up to ruin peak-hour latency:
 - **🧠 `MerchantDirectory.scala` & `application.conf`:** Added a configurable TTL cache (`surcharge.merchants.cacheTtlSeconds = 60`) with single-flight `Future` coalescing (64 concurrent misses = 1 upstream call; failures evicted instead of cached) and moved blocking onboarding calls onto a dedicated daemon thread pool with an `ApplicationLifecycle` shutdown hook.
 - **🧪 `BinTableSpec.scala`:** Added tests for empty tables and boundaries on both sides of nested overlapping ranges.
 
-### 📊 Before vs. After (`node scripts/load-test.mjs` — 64 workers, 20s, prod mode)
+### 📊 Before vs. after (`node scripts/load-test.mjs` — 64 workers, 20s, prod mode)
 
 | Metric | Before (`ff00ee2`) | After | Improvement |
 | --- | ---: | ---: | ---: |
@@ -87,7 +87,7 @@ Two bottlenecks were teaming up to ruin peak-hour latency:
 - **🔢 Rule 3 (Rounding & currency scale):** Used banker's rounding (`HALF_EVEN`) instead of `HALF_UP`, did math in `Double`, and hardcoded 2 decimal places (breaking `JPY` 🇯🇵).
 - **🖥️ Rule 4 (Terminal matches the card):** `NewPaymentPage` used to guess its own surcharge locally, and even after switching to live quotes, didn't spell out *why* a debit/prepaid/unknown card had `$0.00` surcharge.
 
-### ⚖️ Approaches Considered & Trade-offs
+### ⚖️ Approaches considered & trade-offs
 
 | Decision | Chosen | Alternatives Considered & Trade-offs |
 | --- | --- | --- |
@@ -124,7 +124,7 @@ When Merchant A opened Payments, their list sat in the shared BFF cache. When Ha
 3. **External probing:** Did any invalid API key receive `200 OK` from the BFF cache?
 4. **Fix verified & aligned:** Confirm the fix is deployed and verified in production, and coordinate wording with security/legal before replying.
 
-### ⚖️ Approaches Considered & Trade-offs
+### ⚖️ Approaches considered & trade-offs
 
 | Decision | Chosen | Alternatives Considered & Trade-offs |
 | --- | --- | --- |
@@ -156,14 +156,14 @@ Classic **Express 4 + Node 20+** domino effect:
 
 Silently degrading to `$0` surcharge (Rule 2) in the BFF alone creates a **Rule 4 trap**: if `surcharge-service` is down for 2 seconds during preview (customer sees `$0` surcharge) and comes back up right as the cashier hits **Charge**, `payments-api` would re-quote and charge a surcharge the customer never saw! With our fail-closed `503` + **Retry** button in `NewPaymentPage`, the customer is never charged a penny they didn't approve. *(Pair this with signed quotes in Task 7 if we later want safe `$0` degradation during prolonged outages.)*
 
-### ⚖️ Approaches Considered & Trade-offs
+### ⚖️ Approaches considered & trade-offs
 
 | Decision | Chosen | Alternatives Considered & Trade-offs |
 | --- | --- | --- |
 | **Catching async route errors** | **Upgrade to Express 5 (`express@5`)** — native rejected-promise forwarding on every route | • *Express 4 + `asyncHandler` wrapper*: zero dep changes, but easy to forget on a future route.<br>• *Express 4 + `express-async-errors`*: patches Express 4 globally, but adds a monkey-patch dependency that Express 5 obsoletes. |
 | **`surcharge-service` outage behavior** | **2s timeout + 1 fast retry (150ms) on transient 5xx/network errors → fail closed (`503`)** | • *No retry (immediate `503`)*: ~150ms faster on hard outages, but exposes users to every brief deploy blip.<br>• *Degrade to `$0` in BFF*: keeps checkout running, but violates Rule 4 unless `payments-api` locks in the previewed quote (tracked in Task 7!). |
 
-### 📡 How we'd catch this in production before a merchant does
+### 📡 How I'd catch this in production before a merchant does
 
 - **🔁 Container restart & exit-code alerts:** Page on-call immediately on any BFF container restart or non-zero exit (a crashing container should never go unnoticed for weeks).
 - **📈 Route & dependency SLO alerts:** Alert on BFF `5xx` rate (especially `503` on `/api/surcharge/quote`), retry rate, upstream timeout rate, and `surcharge-service` p95 latency spikes.
@@ -176,3 +176,43 @@ Silently degrading to `$0` surcharge (Rule 2) in the BFF alone creates a **Rule 
 - **⏱️ `bff/src/services/surchargeServiceClient.ts`, `paymentsApiProxy.ts`, `config/index.ts`:** Added configurable timeouts (`SURCHARGE_TIMEOUT_MS=2000`, `PAYMENTS_API_TIMEOUT_MS=15000`), 1 fast retry (`SURCHARGE_RETRY_DELAY_MS=150`) on transient network/5xx errors for quotes, safe JSON parsing, and clean `503`/`502` `UpstreamError` mapping.
 - **🧰 `bff/src/middleware/errorHandler.ts`:** Added `res.headersSent` guard and stack logging for unexpected 500s.
 - **🧪 `bff/src/controllers/surcharge.controller.test.ts`:** Added tests for transient retry recovery (`200`), persistent `ENOTFOUND` (`503`), non-JSON error pages (`503`), and `payments-api` outage during merchant lookup (`502`).
+
+---
+
+## 🚨 Task 7: What I'd Fix First Before Going to Production
+
+Ranked in priority order (beyond what's already fixed above):
+
+### 1. 🔁 Duplicate Charges — No End-to-End Idempotency (`P0`)
+- **What's wrong:** `SimulatedGateway` already supports `ChargeRequest.IdempotencyKey`, yet `PaymentService.CreatePayment` (`payments-api/.../Services/PaymentService.cs:16-22`) never passes one, and none of `web/`, `bff/`, or `payments-api/` enforce an `Idempotency-Key` header/constraint. When the gateway drags its feet (test card `4000 0000 0000 0259`) and a request times out, retrying double- or triple-charges the customer.
+- **Why it matters:** Charging a customer twice for one visit is the fastest way to earn chargebacks, angry support tickets, and ex-merchants.
+- **How I'd fix it:** Generate a UUID `Idempotency-Key` per checkout attempt in `NewPaymentPage`, forward it through BFF → `payments-api`, persist `(MerchantId, IdempotencyKey)` with a unique DB constraint (returning `409` if reused with a different payload), and pass the key to `paymentGateway.Charge(...)` so retries safely return the original payment.
+
+### 2. 🔒 Quote-to-Charge TOCTOU Gap & Rule 4 Enforcement (`P0`)
+- **What's wrong:** Previewing a quote and charging a card make two separate trips to `surcharge-service`. If a merchant's rate changes—or `surcharge-service` blips down/up between preview and **Charge** (`SurchargeClient.cs:15-19` silently falls back to `$0` on error)—the customer can be charged a different total than they approved.
+- **Why it matters:** Directly violates Rule 4 (*"what the customer sees is what they pay"*) and card-network surcharge disclosure rules.
+- **How I'd fix it:** Have `surcharge-service` return a short-lived HMAC-signed quote token (or pass `expectedTotal` from preview into `POST /api/payments`), and have `payments-api` verify the charged total matches—returning `409 Conflict` to refresh the quote if it drifted. Bonus: this also unlocks safe `$0` degradation during extended `surcharge-service` outages without ever breaking Rule 4.
+
+### 3. 🕵️ IDOR: `GET /api/payments/:id` Has No Tenant Check (`P1`)
+- **What's wrong:** `PaymentService.GetPayment` (`payments-api/.../Services/PaymentService.cs:53-54`) queries `SingleOrDefaultAsync(x => x.Id == paymentId)` without filtering by `MerchantId`.
+- **Why it matters:** Any authenticated merchant who gets hold of another merchant's payment ID can pull up their full receipt—customer/patient name, amount, card last 4, and gateway reference.
+- **How I'd fix it:** Pass `Merchant` into `GetPayment` and filter `x.Id == paymentId && x.MerchantId == merchant.Id` (matching `RefundPayment`), returning `404` otherwise.
+
+### 4. 💳 PCI-DSS Violation: Raw PAN & CVV Logged in Plaintext (`P1`)
+- **What's wrong:** `RequestLoggingMiddleware.cs` (`payments-api/.../Infrastructure/RequestLoggingMiddleware.cs:16-28`) reads and logs the entire unredacted HTTP request body on every call—dumping full credit card numbers, expiry dates, and CVVs straight into application logs on `POST /api/payments`. Raw card data also hops through `web` → `bff` → `payments-api`.
+- **Why it matters:** Logging CVV/SAD or unmasked PANs is a textbook PCI-DSS violation (Requirements 3.3 / 3.4) and turns log aggregation into a breach waiting to happen.
+- **How I'd fix it:** Immediately stop logging request bodies (or strictly allowlist/redact non-sensitive fields), purge existing logs, and move card capture to gateway-hosted fields/tokenization so raw PAN/CVV never touch the BFF or `payments-api`.
+
+### 5. 🔑 Plaintext API Keys & Infinite-TTL `merchantCache` (`P2`)
+- **What's wrong:** Merchant API keys sit in plaintext in the DB (`Merchant.cs` / `MerchantAuthenticationMiddleware.cs`), `bff/src/services/merchantService.ts` caches `apiKey → Merchant` **forever** with no TTL, and `surcharge-service` has no internal service-to-service auth.
+- **Why it matters:** A DB dump exposes every merchant's credentials, revoking a compromised API key doesn't take effect until the BFF restarts, and anyone on the internal network can hit `surcharge-service` unauthenticated.
+- **How I'd fix it:** Store API keys as `keyPrefix` + salted SHA-256/HMAC hash (constant-time compare), add a short TTL (e.g., 60s) or active invalidation to `merchantCache`, and lock down `surcharge-service` with mTLS or a shared service token.
+
+---
+
+## 🚀 What I'd Do With More Time
+
+- **🪙 Integer minor units end-to-end:** Standardize all API contracts and DB columns on `long` minor units (`amountMinor`, `surchargeMinor`, `totalMinor`) + ISO 4217 currency code, formatting to major units only in the UI—eliminating decimal/rounding drift permanently across all 4 services.
+- **⏱️ Hardening `payments-api` & `surcharge-service` defaults:** Set a 2s timeout + circuit breaker on `SurchargeClient`'s `HttpClient` in `payments-api/Program.cs:17` (currently uses the 100s default!), fail fast on boot if `APPLICATION_SECRET` isn't set in `surcharge-service`, and lock down `play.filters.hosts.allowed`.
+- **💸 Partial refunds with proportional surcharge (.NET Task 3):** Add a `Refunds` table (with timestamps, fixing PR #231's settlement attribution too!) supporting multiple partial refunds up to the captured amount with proportional surcharge refunds (Rule 5).
+- **📡 Distributed BFF caching:** Move `paymentListCache` from an in-memory `Map` to Redis once the BFF scales beyond a single replica.
